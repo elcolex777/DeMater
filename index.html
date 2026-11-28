@@ -166,6 +166,16 @@
       border-radius: 20px;
       outline: none;
     }
+    video {
+      width: 100%;
+      height: auto;
+      max-height: 500px;
+      object-fit: contain;
+      background: #000;
+      border-radius: 8px;
+      outline: none;
+      display: block;
+    }
     
     .input-bar {
       padding: 10px 14px;
@@ -594,6 +604,103 @@
       return msgDiv;
     }
 
+    // ===== Client-side video muxing with ffmpeg.wasm (lazy-loaded, no CDN) =====
+    let lastUploadedVideo = null;
+    let ffmpegScriptPromise = null;
+    let ffmpegInstancePromise = null;
+
+    function loadFFmpegScript() {
+      if (!ffmpegScriptPromise) {
+        ffmpegScriptPromise = new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = '/static/ffmpeg/ffmpeg.js';
+          s.onload = () => resolve();
+          s.onerror = () => { ffmpegScriptPromise = null; reject(new Error('Не удалось загрузить ffmpeg.wasm')); };
+          document.head.appendChild(s);
+        });
+      }
+      return ffmpegScriptPromise;
+    }
+
+    function getFFmpeg() {
+      if (!ffmpegInstancePromise) {
+        ffmpegInstancePromise = (async () => {
+          await loadFFmpegScript();
+          const ff = new FFmpegWASM.FFmpeg();
+          // NB: no classWorkerURL — the UMD build resolves it against a bogus
+          // build-time file:// path; without it the worker is loaded relative
+          // to this script's own URL (/static/ffmpeg/814.ffmpeg.js).
+          await ff.load({
+            coreURL: '/static/ffmpeg/ffmpeg-core.js',
+            wasmURL: '/static/ffmpeg/ffmpeg-core.wasm'
+          });
+          return ff;
+        })();
+        ffmpegInstancePromise.catch(() => { ffmpegInstancePromise = null; });
+      }
+      return ffmpegInstancePromise;
+    }
+
+    async function attachCensoredVideo(msgEl, videoFile, audioUrl) {
+      const statusEl = document.createElement('div');
+      statusEl.innerHTML = '<em>Генерирую видео с новой дорожкой…</em>';
+      msgEl.appendChild(statusEl);
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+      try {
+        const isWebm = /\.webm$/i.test(videoFile.name) || (videoFile.type || '').includes('webm');
+        const inName = isWebm ? 'in.webm' : 'in.mp4';
+        const outName = isWebm ? 'out.webm' : 'out.mp4';
+        const ffmpeg = await getFFmpeg();
+        const audioResp = await fetch(audioUrl);
+        if (!audioResp.ok) throw new Error('Не удалось скачать зацензурированное аудио');
+        const [videoBuf, audioBuf] = await Promise.all([videoFile.arrayBuffer(), audioResp.arrayBuffer()]);
+        await ffmpeg.writeFile(inName, new Uint8Array(videoBuf));
+        await ffmpeg.writeFile('cens.wav', new Uint8Array(audioBuf));
+        const args = ['-i', inName, '-i', 'cens.wav', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy'];
+        if (isWebm) args.push('-c:a', 'libopus', '-b:a', '96k');
+        else args.push('-c:a', 'aac');
+        args.push('-shortest', outName);
+        const rc = await ffmpeg.exec(args);
+        if (rc !== 0) throw new Error('ffmpeg вернул код ' + rc);
+        const outData = await ffmpeg.readFile(outName);
+        try { ffmpeg.deleteFile(inName); ffmpeg.deleteFile('cens.wav'); ffmpeg.deleteFile(outName); } catch (e) {}
+        const blob = new Blob([outData], { type: isWebm ? 'video/webm' : 'video/mp4' });
+        const url = URL.createObjectURL(blob);
+        const baseName = (videoFile.name || 'video').replace(/\.[^.]+$/, '') || 'video';
+        const dlName = baseName + '_censored.' + (isWebm ? 'webm' : 'mp4');
+        statusEl.innerHTML = `
+          <div class="audio-block">
+            <div class="audio-block-title">
+              <span>📹 Зацензурированное видео</span>
+              <div class="audio-block-actions">
+                <a href="${url}" download="${dlName}">Скачать</a>
+              </div>
+            </div>
+            <video controls preload="auto" src="${url}"></video>
+          </div>`;
+        // превью: рисуем первый кадр в poster, чтобы блок не был чёрным до воспроизведения
+        const vid = statusEl.querySelector('video');
+        const grabFrame = () => {
+          try {
+            const c = document.createElement('canvas');
+            c.width = vid.videoWidth || 640;
+            c.height = vid.videoHeight || 360;
+            c.getContext('2d').drawImage(vid, 0, 0, c.width, c.height);
+            vid.poster = c.toDataURL('image/jpeg', 0.7);
+            vid.currentTime = 0;
+          } catch (e) {}
+        };
+        vid.addEventListener('loadeddata', () => {
+          try { vid.currentTime = 0.1; } catch (e) { grabFrame(); }
+        }, { once: true });
+        vid.addEventListener('seeked', grabFrame, { once: true });
+      } catch (e) {
+        console.warn('Не удалось собрать видео в браузере:', e);
+        statusEl.innerHTML = '<em style="color:var(--danger)">не удалось собрать видео в браузере</em>';
+      }
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+    }
+
     async function sendRequest(formData) {
       formData.append('session_id', sessionId);
       const loadingMsg = appendMessage('bot', '<em>Обработка...</em>');
@@ -654,6 +761,8 @@
                 messagesBox.scrollTop = messagesBox.scrollHeight;
               }
             } else if (eventType === 'final') {
+              const pendingVideo = lastUploadedVideo;
+              lastUploadedVideo = null;
               if (parsed.error) {
                 loadingMsg.innerHTML = `<span style="color:var(--danger)">Ошибка при обработке: ${parsed.error}</span>`;
                 return;
@@ -692,6 +801,17 @@
               }
 
               loadingMsg.innerHTML = content;
+
+              // Telegram-style confetti fountain from the censored audio card
+              if (parsed.audio_url) {
+                const censoredCard = loadingMsg.querySelector('.audio-block');
+                if (censoredCard) requestAnimationFrame(() => launchConfettiFountain(censoredCard));
+              }
+
+              // If the upload was a video, mux the censored audio into it in the browser
+              if (parsed.audio_url && pendingVideo) {
+                attachCensoredVideo(loadingMsg, pendingVideo, parsed.audio_url);
+              }
             }
           }
         }
@@ -801,6 +921,7 @@
       if (fileInput.files.length === 0) return;
       const file = fileInput.files[0];
       const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|avi|mkv|webm)$/i.test(file.name);
+      lastUploadedVideo = isVideo ? file : null;
 
       if (isVideo) {
         const loadingMsg = appendMessage('user', `🎬 Видео: <b>${file.name}</b> (извлечение звука...)`);
@@ -982,6 +1103,94 @@
         hideTooltip();
       }
     });
+
+    // ===== Telegram-style confetti fountain (vanilla JS, no dependencies) =====
+    const CONFETTI_COLORS = ['#FF3B30', '#FF9500', '#FFCC00', '#34C759', '#00C7BE', '#007AFF', '#5856D6', '#FF2D55', '#FFFFFF'];
+
+    function launchConfettiFountain(sourceEl) {
+      try {
+        if (!sourceEl) return;
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+        const rect = sourceEl.getBoundingClientRect();
+        if (!rect.width && !rect.height) return;
+
+        const canvas = document.createElement('canvas');
+        canvas.setAttribute('aria-hidden', 'true');
+        canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;';
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.floor(window.innerWidth * dpr);
+        canvas.height = Math.floor(window.innerHeight * dpr);
+        document.body.appendChild(canvas);
+        const ctx = canvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const DURATION = 3000;   // total burst lifetime per particle (~3s)
+        const COUNT = 110;       // 80-150 particles
+        const GRAVITY = 0.32;
+        const originX = Math.max(8, rect.left);           // left edge of the audio card
+        const originY = rect.top + rect.height / 2;
+        const parts = [];
+        for (let i = 0; i < COUNT; i++) {
+          const angle = (-70 + Math.random() * 60) * Math.PI / 180; // cone: up and to the right
+          const speed = 9 + Math.random() * 11;
+          parts.push({
+            x: originX + (Math.random() - 0.5) * 6,
+            y: originY + (Math.random() - 0.5) * rect.height * 0.6,
+            vx: Math.cos(angle) * speed,
+            vy: -Math.abs(Math.sin(angle) * speed) - 4,
+            w: 6 + Math.random() * 6,
+            h: 4 + Math.random() * 8,
+            round: Math.random() < 0.35,
+            color: CONFETTI_COLORS[(Math.random() * CONFETTI_COLORS.length) | 0],
+            rot: Math.random() * Math.PI * 2,
+            vr: (Math.random() - 0.5) * 0.3,
+            sway: Math.random() * Math.PI * 2,
+            born: performance.now() + Math.random() * 500 // staggered fountain emission
+          });
+        }
+
+        let raf;
+        function frame(now) {
+          ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+          let alive = 0;
+          for (const p of parts) {
+            if (now < p.born) { alive++; continue; }
+            const age = now - p.born;
+            if (age > DURATION) continue;
+            alive++;
+            p.vy += GRAVITY;
+            p.vx *= 0.995;
+            p.x += p.vx + Math.sin(now / 120 + p.sway) * 0.6;
+            p.y += p.vy;
+            p.rot += p.vr;
+            const life = 1 - age / DURATION;
+            ctx.save();
+            ctx.globalAlpha = Math.max(0, Math.min(1, life * 1.6)); // fade-out
+            ctx.translate(p.x, p.y);
+            ctx.rotate(p.rot);
+            ctx.fillStyle = p.color;
+            if (p.round) {
+              ctx.beginPath();
+              ctx.arc(0, 0, p.w / 2, 0, Math.PI * 2);
+              ctx.fill();
+            } else {
+              ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h);
+            }
+            ctx.restore();
+          }
+          if (alive > 0) {
+            raf = requestAnimationFrame(frame);
+          } else {
+            canvas.remove();
+          }
+        }
+        raf = requestAnimationFrame(frame);
+        // safety net: never leave the canvas behind
+        setTimeout(() => { cancelAnimationFrame(raf); if (canvas.isConnected) canvas.remove(); }, DURATION + 1200);
+      } catch (e) {
+        /* confetti must never break the chat */
+      }
+    }
   </script>
 </body>
 </html>

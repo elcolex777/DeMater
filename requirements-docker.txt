@@ -1,0 +1,4 @@
+fastapi[standard]
+vosk
+numpy
+faster-whisper

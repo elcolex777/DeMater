@@ -1,0 +1,8 @@
+services:
+  demater:
+    build: .
+    image: demater:local
+    container_name: demater
+    ports:
+      - "8070:8070"
+    restart: unless-stopped
